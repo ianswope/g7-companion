@@ -15,6 +15,21 @@ Keep the Dexcom app and its alerts as your source of truth. Never make a
 treatment decision from this number. If Dexcom changes their service, this
 may stop working without warning.
 
+## Dexcom's terms
+
+G7 Companion is free and always will be. It is a community project, and Dexcom
+has not approved it.
+
+[Dexcom's Terms of Use](https://www.dexcom.com/en-us/legal/terms-of-use)
+restrict sharing your account password, letting a third party use their
+services, and using unauthorized software or automated processes to reach
+them. Signing in here may break those terms, and Dexcom says it can suspend or
+end service when they are broken. That risk falls on **the wearer's account**,
+so make sure the wearer, or their parent, knows and agrees before you sign in.
+
+Dexcom's official developer API is not an alternative for this: its readings
+arrive an hour late in the US and three hours late elsewhere.
+
 ## What you need
 
 - The Dexcom username and password of **the person wearing the G7**: the
@@ -53,7 +68,9 @@ from the address bar. Every app has a "Sign in with account ID" option.
    enter the wearer's Dexcom account.
 
 The password goes into your login Keychain. After an update, macOS may ask
-once whether G7 Companion can use it; choose **Always Allow**.
+for your Mac's keychain password before G7 Companion can use it. Enter it and
+choose **Always Allow**, or choose **Deny**, then **Sign in…** and enter the
+Dexcom account again, which needs no keychain password.
 
 ### Windows 10 and 11
 

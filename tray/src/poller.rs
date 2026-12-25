@@ -46,9 +46,28 @@ pub struct Secrets<'a> {
 
 pub const KEYCHAIN: Secrets<'static> = Secrets { load: &store::load_password, save: &store::save_password };
 
-/// Poll once. Never authenticates while a password failure or a Dexcom
-/// back-off is in force, because every failed attempt counts towards a
-/// lockout that also hits the wearer's phone.
+/// How long to leave the credential store alone after it refuses. On macOS
+/// every read can raise a Keychain prompt, so do not ask on every poll.
+const SECRET_BACKOFF_SECONDS: i64 = 5 * 60;
+
+enum PollError {
+    Share(ShareError),
+    /// The credential store has no password for this account.
+    PasswordMissing,
+    /// The credential store refused or failed.
+    PasswordUnreadable(String),
+}
+
+impl From<ShareError> for PollError {
+    fn from(e: ShareError) -> Self {
+        PollError::Share(e)
+    }
+}
+
+/// Poll once. The password is read only when a new Dexcom session is needed,
+/// not while the cached one still works. Never authenticates while a password
+/// failure or a Dexcom back-off is in force, because every failed attempt
+/// counts towards a lockout that also hits the wearer's phone.
 pub fn poll(store: &Store, client_for: &dyn Fn(Region) -> Client, minutes: u32) -> Snapshot {
     poll_with(store, client_for, &KEYCHAIN, minutes)
 }
@@ -66,14 +85,9 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
     if state.backoff_until > now() {
         return cached(&settings, &state, state.backoff_message.clone(), false);
     }
-    let password = match (secrets.load)() {
-        Ok(Some(p)) => p,
-        Ok(None) => return cached(&settings, &state, "The saved password is missing. Sign in again.".into(), true),
-        Err(e) => return cached(&settings, &state, e, false),
-    };
-
+    let session_before = state.session_id.clone();
     let client = client_for(settings.region);
-    match fetch(&client, &settings, &mut state, &password, minutes) {
+    match fetch(&client, &settings, &mut state, secrets, minutes) {
         Ok(readings) => {
             state.readings = readings;
             state.fetched_at = now();
@@ -93,7 +107,29 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
                 backoff_until: 0,
             }
         }
-        Err(err) => {
+        Err(PollError::PasswordMissing) => {
+            cached(&settings, &state, "The saved password is missing. Sign in again.".into(), true)
+        }
+        Err(PollError::PasswordUnreadable(e)) => {
+            // The person may have signed out or in again while a Keychain
+            // prompt was open. What is on disk now wins over what we loaded.
+            let settings = store.load_settings();
+            let mut current = store.load_state();
+            if !settings.has_account() {
+                return Snapshot { message: "Not signed in.".into(), ..Default::default() };
+            }
+            if current.session_id != session_before {
+                return cached(&settings, &current, String::new(), false);
+            }
+            current.session_id = None;
+            current.backoff_until = now() + SECRET_BACKOFF_SECONDS;
+            current.backoff_message = "Could not read the saved password. Sign in again to fix this.".into();
+            current.backoff_lockout = false;
+            current.last_error = e;
+            let _ = store.save_state(&current);
+            cached(&settings, &current, current.backoff_message.clone(), false)
+        }
+        Err(PollError::Share(err)) => {
             let msg = err.message();
             match &err {
                 ShareError::BadCredentials(_) => {
@@ -118,18 +154,19 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
     }
 }
 
-fn fetch(client: &Client, settings: &Settings, state: &mut State, password: &str, minutes: u32) -> Result<Vec<Reading>, ShareError> {
+fn fetch(client: &Client, settings: &Settings, state: &mut State, secrets: &Secrets, minutes: u32) -> Result<Vec<Reading>, PollError> {
+    let password = || (secrets.load)().map_err(PollError::PasswordUnreadable)?.ok_or(PollError::PasswordMissing);
     let (sid, fresh) = match &state.session_id {
         Some(sid) if crate::share::is_uuid(sid) => (sid.clone(), false),
-        _ => (new_session(client, settings, state, password)?, true),
+        _ => (new_session(client, settings, state, &password()?)?, true),
     };
     match client.readings(&sid, minutes, 288) {
         Err(ShareError::SessionGone) if !fresh => {
             state.session_id = None;
-            let sid = new_session(client, settings, state, password)?;
-            client.readings(&sid, minutes, 288)
+            let sid = new_session(client, settings, state, &password()?)?;
+            Ok(client.readings(&sid, minutes, 288)?)
         }
-        other => other,
+        other => Ok(other?),
     }
 }
 

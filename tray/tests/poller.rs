@@ -4,7 +4,7 @@
 use g7::poller::{self, Credentials, Secrets};
 use g7::share::{Client, Region};
 use g7::store::Store;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
@@ -116,6 +116,8 @@ struct Env {
     store: Store,
     dir: std::path::PathBuf,
     secret: RefCell<Option<String>>,
+    loads: Cell<u32>,
+    refuse: Cell<bool>,
 }
 
 impl Env {
@@ -125,7 +127,7 @@ impl Env {
         let dir = std::env::temp_dir().join(format!("g7-poller-{}-{:?}", std::process::id(), thread::current().id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::at(dir.clone()).unwrap();
-        Env { fake, base, store, dir, secret: RefCell::new(None) }
+        Env { fake, base, store, dir, secret: RefCell::new(None), loads: Cell::new(0), refuse: Cell::new(false) }
     }
 
     fn calls(&self) -> Vec<String> {
@@ -135,7 +137,13 @@ impl Env {
     fn with<R>(&self, f: impl FnOnce(&dyn Fn(Region) -> Client, &Secrets) -> R) -> R {
         let base = self.base.clone();
         let client_for = move |_r: Region| Client::with_base(&base);
-        let load = || Ok(self.secret.borrow().clone());
+        let load = || {
+            self.loads.set(self.loads.get() + 1);
+            if self.refuse.get() {
+                return Err("refused".to_string());
+            }
+            Ok(self.secret.borrow().clone())
+        };
         let save = |p: &str| {
             *self.secret.borrow_mut() = Some(p.to_string());
             Ok(())
@@ -210,6 +218,47 @@ fn expired_session_logs_in_once() {
             "/Publisher/ReadPublisherLatestGlucoseValues"
         ]
     );
+}
+
+#[test]
+fn password_is_read_only_for_a_new_session() {
+    let env = Env::new();
+    env.sign_in("correct horse").unwrap();
+    env.refuse.set(true);
+    assert!(env.poll().live);
+    assert!(env.poll().live);
+    assert_eq!(env.loads.get(), 0, "a working session needs no password");
+    env.refuse.set(false);
+    env.fake.lock().unwrap().kill_sessions = true;
+    assert!(env.poll().live);
+    assert_eq!(env.loads.get(), 1);
+}
+
+#[test]
+fn refused_password_is_not_asked_for_on_every_poll() {
+    let env = Env::new();
+    env.sign_in("correct horse").unwrap();
+    env.refuse.set(true);
+    env.fake.lock().unwrap().kill_sessions = true;
+    let snap = env.poll();
+    assert!(!snap.live);
+    assert!(snap.message.contains("Sign in again"), "{}", snap.message);
+    assert_eq!(snap.latest().unwrap().v, 142, "the cached reading stays visible");
+    assert!(snap.backoff_until > g7::model::now());
+    env.poll();
+    assert_eq!(env.loads.get(), 1, "one prompt, not one per poll");
+    env.refuse.set(false);
+    env.sign_in("correct horse").unwrap();
+    assert!(env.poll().live, "signing in again clears the wait");
+}
+
+#[test]
+fn missing_password_asks_for_sign_in() {
+    let env = Env::new();
+    env.sign_in("correct horse").unwrap();
+    *env.secret.borrow_mut() = None;
+    env.fake.lock().unwrap().kill_sessions = true;
+    assert!(env.poll().needs_login);
 }
 
 #[test]

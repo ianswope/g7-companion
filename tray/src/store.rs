@@ -167,6 +167,11 @@ pub fn load_password() -> Result<Option<String>, String> {
 }
 
 pub fn save_password(p: &str) -> Result<(), String> {
+    // macOS ties a Keychain item to the build that created it, and updating an
+    // item reads it first, which prompts if another build made it. Replacing
+    // the item makes it belong to this build.
+    #[cfg(target_os = "macos")]
+    delete_password().map_err(|e| format!("Could not replace the password in the credential store: {e}"))?;
     entry()?.set_password(p).map_err(|e| format!("Could not save the password to the credential store: {e}"))
 }
 
