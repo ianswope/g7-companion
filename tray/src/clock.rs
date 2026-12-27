@@ -5,7 +5,6 @@
 //! carried forward by uptime, which setting the clock does not move.
 
 use crate::model;
-use crate::share::Reading;
 use std::sync::Mutex;
 
 static MARK: Mutex<Option<Mark>> = Mutex::new(None);
@@ -41,8 +40,9 @@ pub fn now() -> Now {
 }
 
 /// Call after every good fetch.
-pub fn note(server_now: Option<i64>, readings: &[Reading]) {
-    *MARK.lock().unwrap_or_else(|e| e.into_inner()) = mark(server_now, readings, uptime(), model::now());
+pub fn note(server_now: Option<i64>) {
+    let mut held = MARK.lock().unwrap_or_else(|e| e.into_inner());
+    *held = mark(*held, server_now, uptime());
 }
 
 fn read(mark: Option<Mark>, uptime: i64, wall: i64) -> Now {
@@ -52,11 +52,10 @@ fn read(mark: Option<Mark>, uptime: i64, wall: i64) -> Now {
     }
 }
 
-fn mark(server_now: Option<i64>, readings: &[Reading], uptime: i64, wall: i64) -> Option<Mark> {
-    // No Date header: believe our own clock unless a reading is ahead of it.
-    let ahead = readings.first().is_some_and(|r| r.t - wall > model::CLOCK_SLACK_SECONDS);
-    let server = server_now.or((!ahead).then_some(wall))?;
-    Some(Mark { server, uptime })
+/// A response without a usable `Date` keeps the mark already held. The
+/// computer's own clock is never a substitute: it is the thing in doubt.
+fn mark(held: Option<Mark>, server_now: Option<i64>, uptime: i64) -> Option<Mark> {
+    server_now.map(|server| Mark { server, uptime }).or(held)
 }
 
 /// Seconds on a clock that nobody can set and that keeps counting in sleep.
@@ -109,7 +108,7 @@ pub fn parse_http_date(s: &str) -> Option<i64> {
 mod tests {
     use super::*;
     use crate::model::{bar_label, Unit};
-    use crate::share::Trend;
+    use crate::share::{Reading, Trend};
 
     const TRUTH: i64 = 1_760_112_345;
 
@@ -117,7 +116,7 @@ mod tests {
     fn a_slow_clock_does_not_make_an_old_reading_look_current() {
         let r = Reading { t: TRUTH - 25 * 60, v: 142, trend: Trend::Flat };
         let slow = TRUTH - 20 * 60;
-        let m = mark(Some(TRUTH), &[r], 100, slow);
+        let m = mark(None, Some(TRUTH), 100);
         let label = |n: Now| bar_label(Some(&r), n.secs, Unit::Mgdl, n.stale_limit(10), true);
         assert_eq!(label(read(m, 100, slow)), "142 → 25m");
         assert_eq!(label(read(m, 160, slow - 99_999)), "142 → 26m", "later clock changes do not matter");
@@ -126,9 +125,11 @@ mod tests {
 
     #[test]
     fn without_a_date_header() {
-        let r = Reading { t: TRUTH, v: 142, trend: Trend::Flat };
-        assert_eq!(mark(None, &[r], 7, TRUTH + 30), Some(Mark { server: TRUTH + 30, uptime: 7 }));
-        assert_eq!(mark(None, &[r], 7, TRUTH - 1200), None);
+        let held = mark(None, Some(TRUTH), 100);
+        assert_eq!(mark(held, None, 400), held, "keeps Dexcom's time");
+        let slow = TRUTH - 20 * 60;
+        assert_eq!(read(held, 400, slow), Now { secs: TRUTH + 300, known: true });
+        assert_eq!(mark(None, None, 7), None, "this computer's clock is not a substitute");
     }
 
     #[test]

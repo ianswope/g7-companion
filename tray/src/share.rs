@@ -277,7 +277,7 @@ impl Client {
         };
         let mut out: Vec<Reading> = items.iter().take(288).filter_map(normalize).collect();
         out.sort_by(|a, b| b.t.cmp(&a.t));
-        crate::clock::note(server_now, &out);
+        crate::clock::note(server_now);
         Ok(out)
     }
 }

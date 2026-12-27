@@ -63,8 +63,6 @@ BAD_CREDENTIALS = {
 LOCKOUT_CODE = "SSO_AuthenticateMaxAttemptsExceeed"
 LOCKOUT_SECONDS = 30 * 60
 TRANSIENT_BACKOFF_SECONDS = 90
-# A phone's clock may run a little ahead. Further than this and it is ours that is wrong.
-CLOCK_SLACK_SECONDS = 300
 
 
 class ShareError(Exception):
@@ -432,13 +430,23 @@ def _same_boot(doc):
     return bool(boot_id()) and doc.get("boot_id") == boot_id()
 
 
-def _clock_mark(server_now, readings):
-    """Dexcom's time and this computer's uptime at one moment, for _true_now."""
+def _saved_mark(dirs):
+    """The last clock mark, if it was made since this computer started."""
+    mark = (read_json(dirs.state, "last.json") or {}).get("clock")
+    if (isinstance(mark, dict) and _same_boot(mark) and isinstance(mark.get("server"), int)
+            and isinstance(mark.get("uptime"), int) and uptime() >= mark["uptime"]):
+        return mark
+    return None
+
+
+def _clock_mark(dirs, server_now):
+    """Dexcom's time and this computer's uptime at one moment, for _true_now.
+
+    A response without a usable Date keeps the mark already held. The
+    computer's own clock is never a substitute: it is the thing in doubt.
+    """
     if server_now is None:
-        # No Date header. Believe our own clock unless a reading is ahead of it.
-        server_now = now()
-        if readings and readings[0]["t"] > server_now + CLOCK_SLACK_SECONDS:
-            return None
+        return _saved_mark(dirs)
     return {"server": server_now, "uptime": uptime(), "boot_id": boot_id()}
 
 
@@ -446,13 +454,11 @@ def _true_now(dirs):
     """The time by Dexcom's clock, and whether it is known.
 
     The computer's clock can be slow, and a slow clock makes an old reading
-    look new. Without a fetch since boot there is nothing to check it against.
+    look new. Until Dexcom's time is seen there is nothing to check it against.
     """
-    mark = (read_json(dirs.state, "last.json") or {}).get("clock")
-    if isinstance(mark, dict) and _same_boot(mark):
-        server, up = mark.get("server"), mark.get("uptime")
-        if isinstance(server, int) and isinstance(up, int) and uptime() >= up:
-            return server + uptime() - up, True
+    mark = _saved_mark(dirs)
+    if mark:
+        return mark["server"] + uptime() - mark["uptime"], True
     return now(), False
 
 
@@ -573,7 +579,7 @@ def read_latest(dirs, minutes, max_count):
 
     remove_file(dirs.state, "backoff.json")
     write_json(dirs.state, "last.json", {
-        "fetched_at": now(), "readings": readings[:288], "clock": _clock_mark(server_now, readings)})
+        "fetched_at": now(), "readings": readings[:288], "clock": _clock_mark(dirs, server_now)})
     return {"ok": True, "readings": readings, "fetched_at": now(), "source": "live",
             "account": account_label(creds), "region": creds["region"]}
 
@@ -713,7 +719,7 @@ def cmd_login(dirs, args):
     remove_file(dirs.state, "auth.json")
     remove_file(dirs.state, "backoff.json")
     write_json(dirs.state, "last.json", {
-        "fetched_at": now(), "readings": readings, "clock": _clock_mark(server_now, readings)})
+        "fetched_at": now(), "readings": readings, "clock": _clock_mark(dirs, server_now)})
     latest = readings[0] if readings else None
     return _login_report(interactive, {"ok": True, "account": account_label(creds), "region": region,
            "latest": latest, "now": _true_now(dirs)[0], "message": "Signed in."}, 0)

@@ -125,7 +125,9 @@ Three rules keep that promise when the computer itself misbehaves:
   back-off. After a restart the saved wall-clock time is all there is.
 - **Ages run on Dexcom's clock.** The `Date` header of the last good readings
   call, plus uptime since then, is the time a reading's age is measured from.
-  Until that is known the reading is drawn as stale. A computer whose clock is
+  A response without a usable `Date` leaves that time as it was, and until
+  one has been seen the reading is drawn as stale. The computer's own clock is
+  never used instead. A computer whose clock is
   slow would otherwise show an old reading as a new one.
 
 ## What the user has to supply

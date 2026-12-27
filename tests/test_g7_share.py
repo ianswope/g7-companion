@@ -347,6 +347,27 @@ class HelperTest(unittest.TestCase):
         rc, doc = self.run_cmd("read")
         self.assertFalse(doc["clock_ok"])
 
+    def test_a_response_without_a_date_never_trusts_our_clock(self):
+        parse = self.mod._http_date
+        slow = lambda: int(time.time()) - 1200
+        self.mod.now = slow
+        self.mod._http_date = lambda text: None
+        self.sign_in()
+        rc, doc = self.run_cmd("read")
+        self.assertEqual(doc["source"], "live")
+        self.assertFalse(doc["clock_ok"], "no Date seen yet, so the age is unknown")
+        # Once Dexcom's time is held, a response without one does not replace it.
+        self.mod._http_date = parse
+        self.run_cmd("read")
+        self.mod._http_date = lambda text: None
+        rc, doc = self.run_cmd("read")
+        self.assertEqual(doc["source"], "live")
+        self.assertTrue(doc["clock_ok"])
+        self.assertLess(abs(doc["now"] - time.time()), 5)
+        self.mod.boot_id = lambda: "another-boot"
+        rc, doc = self.run_cmd("read")
+        self.assertFalse(doc["clock_ok"], "a mark from before a restart is not kept")
+
     def test_http_dates(self):
         self.assertEqual(self.mod._http_date("Fri, 10 Oct 2025 16:05:45 GMT"), 1760112345)
         for bad in (None, "", "yesterday", "Thu, 01 Jan 1970 00:00:00 GMT"):
