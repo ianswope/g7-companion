@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -17,10 +18,10 @@ Panel {
   ipcTarget: "ianswope.g7-companion"
   manageIpc: false
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color background: bar ? bar.background : Color.background
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color background: bar ? bar.background : Commons.Color.background
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   // Same two reds as the menu-bar app: darker under the urgent-low line,
   // lighter between that and the ordinary low line.
