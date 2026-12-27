@@ -1,9 +1,12 @@
 //! One poll of Dexcom Share, with the session cache and the back-off rules
 //! from docs/share-api.md. The tray app and the `g7` CLI both call this.
 
+use crate::clock::uptime;
 use crate::model::now;
 use crate::share::{Client, Reading, Region, ShareError, LOCKOUT_SECONDS, TRANSIENT_BACKOFF_SECONDS};
 use crate::store::{self, Settings, State, Store};
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// What the UI needs to draw. Built from a poll, or from the cache alone.
 #[derive(Clone, Debug, Default)]
@@ -50,7 +53,37 @@ pub const KEYCHAIN: Secrets<'static> = Secrets { load: &store::load_password, sa
 /// every read can raise a Keychain prompt, so do not ask on every poll.
 const SECRET_BACKOFF_SECONDS: i64 = 5 * 60;
 
+/// The wait in force, measured by uptime.
+struct Wait {
+    dir: PathBuf,
+    /// The `backoff_until` it belongs to.
+    until: i64,
+    uptime_until: i64,
+}
+
+static WAIT: Mutex<Option<Wait>> = Mutex::new(None);
+
+fn start_wait(store: &Store, state: &mut State, seconds: i64) {
+    state.backoff_until = now() + seconds;
+    *WAIT.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(Wait { dir: store.dir().to_path_buf(), until: state.backoff_until, uptime_until: uptime() + seconds });
+}
+
+/// Seconds left to wait. Correcting the clock must not cut a wait short, so
+/// this goes by uptime. After a restart only the saved time is left.
+fn wait_left(store: &Store, state: &State) -> i64 {
+    let wait = WAIT.lock().unwrap_or_else(|e| e.into_inner());
+    match &*wait {
+        Some(w) if w.until == state.backoff_until && w.dir == store.dir() => (w.uptime_until - uptime()).max(0),
+        _ => (state.backoff_until - now()).max(0),
+    }
+}
+
+const DISK_MESSAGE: &str = "Not signing in to Dexcom, because this computer cannot save files.";
+
 enum PollError {
+    /// The outcome of a sign-in could not be written down, so none was tried.
+    DiskUnwritable(String),
     Share(ShareError),
     /// The credential store has no password for this account.
     PasswordMissing,
@@ -82,12 +115,13 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
         let msg = if state.auth_message.is_empty() { "Sign in again.".to_string() } else { state.auth_message.clone() };
         return cached(&settings, &state, msg, true);
     }
-    if state.backoff_until > now() {
+    let left = wait_left(store, &state);
+    if left > 0 {
+        state.backoff_until = now() + left;
         return cached(&settings, &state, state.backoff_message.clone(), false);
     }
-    let session_before = state.session_id.clone();
     let client = client_for(settings.region);
-    match fetch(&client, &settings, &mut state, secrets, minutes) {
+    match fetch(store, &client, &settings, &mut state, secrets, minutes) {
         Ok(readings) => {
             state.readings = readings;
             state.fetched_at = now();
@@ -107,6 +141,7 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
                 backoff_until: 0,
             }
         }
+        Err(PollError::DiskUnwritable(e)) => cached(&settings, &state, format!("{DISK_MESSAGE} {e}"), false),
         Err(PollError::PasswordMissing) => {
             cached(&settings, &state, "The saved password is missing. Sign in again.".into(), true)
         }
@@ -118,11 +153,12 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
             if !settings.has_account() {
                 return Snapshot { message: "Not signed in.".into(), ..Default::default() };
             }
-            if current.session_id != session_before {
+            // `fetch` saved the state without a session before it asked.
+            if current.session_id.is_some() {
                 return cached(&settings, &current, String::new(), false);
             }
             current.session_id = None;
-            current.backoff_until = now() + SECRET_BACKOFF_SECONDS;
+            start_wait(store, &mut current, SECRET_BACKOFF_SECONDS);
             current.backoff_message = "Could not read the saved password. Sign in again to fix this.".into();
             current.backoff_lockout = false;
             current.last_error = e;
@@ -138,12 +174,12 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
                     state.session_id = None;
                 }
                 ShareError::Lockout => {
-                    state.backoff_until = now() + LOCKOUT_SECONDS;
+                    start_wait(store, &mut state, LOCKOUT_SECONDS);
                     state.backoff_message = msg.clone();
                     state.backoff_lockout = true;
                 }
                 ShareError::Transient(_) | ShareError::Dexcom(_) | ShareError::SessionGone => {
-                    state.backoff_until = now() + TRANSIENT_BACKOFF_SECONDS;
+                    start_wait(store, &mut state, TRANSIENT_BACKOFF_SECONDS);
                     state.backoff_message = msg.clone();
                 }
             }
@@ -154,16 +190,26 @@ pub fn poll_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secrets: 
     }
 }
 
-fn fetch(client: &Client, settings: &Settings, state: &mut State, secrets: &Secrets, minutes: u32) -> Result<Vec<Reading>, PollError> {
-    let password = || (secrets.load)().map_err(PollError::PasswordUnreadable)?.ok_or(PollError::PasswordMissing);
+fn fetch(store: &Store, client: &Client, settings: &Settings, state: &mut State, secrets: &Secrets, minutes: u32) -> Result<Vec<Reading>, PollError> {
+    // A rejected password that is not remembered would be sent again on every
+    // poll until Dexcom locked the account. So save first, then sign in.
+    let password = |state: &State| {
+        store.save_state(state).map_err(|e| PollError::DiskUnwritable(e.to_string()))?;
+        (secrets.load)().map_err(PollError::PasswordUnreadable)?.ok_or(PollError::PasswordMissing)
+    };
     let (sid, fresh) = match &state.session_id {
         Some(sid) if crate::share::is_uuid(sid) => (sid.clone(), false),
-        _ => (new_session(client, settings, state, &password()?)?, true),
+        _ => {
+            state.session_id = None;
+            let password = password(state)?;
+            (new_session(client, settings, state, &password)?, true)
+        }
     };
     match client.readings(&sid, minutes, 288) {
         Err(ShareError::SessionGone) if !fresh => {
             state.session_id = None;
-            let sid = new_session(client, settings, state, &password()?)?;
+            let password = password(state)?;
+            let sid = new_session(client, settings, state, &password)?;
             Ok(client.readings(&sid, minutes, 288)?)
         }
         other => Ok(other?),
@@ -219,10 +265,13 @@ pub fn sign_in_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secret
         return Err("A password is required.".into());
     }
     let mut state = store.load_state();
-    if state.backoff_lockout && state.backoff_until > now() {
-        let minutes = ((state.backoff_until - now()) + 59) / 60;
+    let left = wait_left(store, &state);
+    if state.backoff_lockout && left > 0 {
+        let minutes = (left + 59) / 60;
         return Err(format!("Dexcom locked sign-in after too many attempts. Try again in {minutes} minutes."));
     }
+
+    store.save_state(&state).map_err(|e| format!("{DISK_MESSAGE} {e}"))?;
 
     let mut settings = store.load_settings();
     settings.region = creds.region;
@@ -235,7 +284,7 @@ pub fn sign_in_with(store: &Store, client_for: &dyn Fn(Region) -> Client, secret
         Ok(r) => r,
         Err(e) => {
             if e == ShareError::Lockout {
-                state.backoff_until = now() + LOCKOUT_SECONDS;
+                start_wait(store, &mut state, LOCKOUT_SECONDS);
                 state.backoff_message = e.message();
                 state.backoff_lockout = true;
                 let _ = store.save_state(&state);
@@ -284,6 +333,24 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_760_112_345;
+
+    #[test]
+    fn correcting_a_slow_clock_does_not_end_the_wait() {
+        let dir = std::env::temp_dir().join(format!("g7-wait-{}", std::process::id()));
+        let store = Store::at(dir.clone()).unwrap();
+        let mut state = State::default();
+        start_wait(&store, &mut state, LOCKOUT_SECONDS);
+        // The clock was 40 minutes slow when the wait was saved, and is right now.
+        state.backoff_until -= 2400;
+        WAIT.lock().unwrap().as_mut().unwrap().until = state.backoff_until;
+        assert!(state.backoff_until < now());
+        assert!(wait_left(&store, &state) > LOCKOUT_SECONDS - 5);
+        WAIT.lock().unwrap().as_mut().unwrap().uptime_until -= LOCKOUT_SECONDS;
+        assert_eq!(wait_left(&store, &state), 0, "the wait does end");
+        *WAIT.lock().unwrap() = None;
+        assert_eq!(wait_left(&store, &state), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn poll_cadence_matches_the_bar() {

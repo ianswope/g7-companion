@@ -243,12 +243,13 @@ pub struct Slot {
 impl Slot {
     pub fn sync(&self, store: &Store, snap: &Snapshot) {
         let settings = store.load_settings();
+        let now = g7::clock::now();
         let content = model::chart_content(
             &snap.readings,
-            model::now(),
+            now.secs,
             settings.unit,
             &settings.thresholds(),
-            settings.stale_minutes(),
+            now.stale_limit(settings.stale_minutes()),
             snap.signed_in,
             snap.needs_login,
             &snap.account,

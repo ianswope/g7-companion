@@ -101,7 +101,7 @@ fn login(store: &Store, args: &[String]) -> ExitCode {
                     "Latest: {} mg/dL {} ({}).",
                     r.v,
                     r.trend.arrow(),
-                    model::format_age_long(model::age_seconds(r, now()))
+                    model::format_age_long(model::age_seconds(r, g7::clock::now().secs))
                 ),
                 None => println!("No reading in the last 24 hours. Check that Share is on in the G7 app."),
             }
@@ -128,13 +128,14 @@ fn read(store: &Store, json: bool) -> ExitCode {
         });
         println!("{doc}");
     } else if let Some(r) = snap.latest() {
-        let age = model::age_seconds(r, now());
+        let clock = g7::clock::now();
+        let stale = model::is_stale(Some(r), clock.secs, clock.stale_limit(settings.stale_minutes()));
         println!(
             "{} {} {}, {}{}",
             model::format_value(r.v, settings.unit),
             settings.unit.label(),
             r.trend.arrow(),
-            model::format_age_long(age),
+            model::age_text(r, clock.secs, stale),
             if snap.live { String::new() } else { format!(" ({})", snap.message) }
         );
     } else {

@@ -74,6 +74,8 @@ function parseHelperOutput(text) {
     needsLogin: doc.needs_login === true,
     retryAfter: isInt(doc.retry_after) ? doc.retry_after : 0,
     fetchedAt: isInt(doc.fetched_at) ? doc.fetched_at : 0,
+    now: isInt(doc.now) ? doc.now : 0,
+    clockOk: doc.clock_ok === true,
     source: doc.source === "live" ? "live" : (doc.source === "cache" ? "cache" : "none"),
     account: sanitize(doc.account, 80),
     readings: readings
@@ -121,8 +123,12 @@ function classify(mgdl, thresholds) {
   return "inRange"
 }
 
+// A phone's clock may run a little ahead. A reading further in the future than
+// this means our clock is wrong, so its age is unknown (-1), not zero.
+var CLOCK_SLACK_SECONDS = 300
+
 function ageSeconds(reading, nowSeconds) {
-  if (!reading) return -1
+  if (!reading || reading.t - nowSeconds > CLOCK_SLACK_SECONDS) return -1
   return Math.max(0, nowSeconds - reading.t)
 }
 
@@ -163,6 +169,23 @@ function isStale(seconds, staleMinutes) {
   return seconds < 0 || seconds > staleMinutes * 60
 }
 
+// Between polls the clock only moves forward: by what the wall clock moved, or
+// by one tick when somebody set the wall clock back.
+function advanceNow(nowSeconds, lastWall, wall, tick) {
+  return nowSeconds + (wall < lastWall ? tick : wall - lastWall)
+}
+
+// The stale limit in force. Until Dexcom's clock has been seen, no reading can
+// be called fresh, whatever its age appears to be.
+function staleLimit(staleMinutes, clockOk) {
+  return clockOk ? staleMinutes : -1
+}
+
+// The age in words. A stale reading that looks new has an age nobody knows.
+function ageText(seconds, stale) {
+  return seconds < 0 || (stale && seconds < 60) ? "age unknown" : formatAgeLong(seconds)
+}
+
 // What the bar shows. The age is part of the label whenever the reading is
 // not fresh, so a number that stopped updating can never pass for a live one.
 function barLabel(reading, nowSeconds, opts) {
@@ -173,7 +196,8 @@ function barLabel(reading, nowSeconds, opts) {
     var arrow = trendArrow(reading.trend)
     if (arrow !== "") parts.push(arrow)
   }
-  if (isStale(age, opts.staleMinutes) || opts.alwaysShowAge === true) parts.push(formatAge(age))
+  var stale = isStale(age, opts.staleMinutes)
+  if (stale || opts.alwaysShowAge === true) parts.push(age < 0 || (stale && age < 60) ? "?" : formatAge(age))
   return parts.join(" ")
 }
 
@@ -183,7 +207,7 @@ function headline(state) {
   if (!state.reading) return state.message || "Waiting for the first reading"
   var age = ageSeconds(state.reading, state.now)
   var base = formatValue(state.reading.v, state.unit) + " " + unitLabel(state.unit) + ", " + trendWords(state.reading.trend)
-  return base + " · " + formatAgeLong(age)
+  return base + " · " + ageText(age, isStale(age, state.staleMinutes))
 }
 
 // Points for the sparkline: x in [0,1] across the window, y in [0,1] from the

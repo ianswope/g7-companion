@@ -199,6 +199,11 @@ impl Client {
     }
 
     fn post(&self, path: &str, body: Option<&Value>, max: u64) -> Result<Value, ShareError> {
+        Ok(self.post_dated(path, body, max)?.0)
+    }
+
+    /// The body, and Dexcom's own time from the `Date` header.
+    fn post_dated(&self, path: &str, body: Option<&Value>, max: u64) -> Result<(Value, Option<i64>), ShareError> {
         let url = format!("{}{}", self.base, path);
         let req = self.agent.post(&url).set("Accept", "application/json");
         let result = match body {
@@ -211,11 +216,13 @@ impl Client {
                 if status != 200 {
                     return Err(ShareError::Transient(format!("Dexcom answered with HTTP {status}.")));
                 }
+                let date = resp.header("Date").and_then(crate::clock::parse_http_date);
                 let raw = read_capped(resp, max)?;
                 if raw.iter().all(|b| b.is_ascii_whitespace()) {
-                    return Ok(Value::Null);
+                    return Ok((Value::Null, date));
                 }
                 serde_json::from_slice(&raw)
+                    .map(|doc| (doc, date))
                     .map_err(|_| ShareError::Transient("Dexcom sent something that was not JSON.".into()))
             }
             Err(ureq::Error::Status(status, resp)) => {
@@ -251,7 +258,7 @@ impl Client {
         Ok(sid)
     }
 
-    /// Newest first, already validated.
+    /// Newest first, already validated. Also tells `clock` what time it is.
     pub fn readings(&self, session_id: &str, minutes: u32, max_count: u32) -> Result<Vec<Reading>, ShareError> {
         if !is_uuid(session_id) {
             return Err(ShareError::SessionGone);
@@ -262,14 +269,15 @@ impl Client {
             minutes.clamp(1, 1440),
             max_count.clamp(1, 288)
         );
-        let doc = self.post(&path, None, READ_MAX_BYTES)?;
+        let (doc, server_now) = self.post_dated(&path, None, READ_MAX_BYTES)?;
         let items = match doc {
-            Value::Null => return Ok(Vec::new()),
+            Value::Null => Vec::new(),
             Value::Array(a) => a,
             _ => return Err(ShareError::Transient("Dexcom did not return a list of readings.".into())),
         };
         let mut out: Vec<Reading> = items.iter().take(288).filter_map(normalize).collect();
         out.sort_by(|a, b| b.t.cmp(&a.t));
+        crate::clock::note(server_now, &out);
         Ok(out)
     }
 }

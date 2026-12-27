@@ -116,6 +116,18 @@ the phone that is actually wearing the sensor. So both clients here stop
 authenticating entirely after a password failure until the user signs in
 again, and never retry during a Dexcom back-off window.
 
+Three rules keep that promise when the computer itself misbehaves:
+
+- **Save first, then sign in.** Before a password is sent, the client writes to
+  its state directory. If that fails it does not sign in, because a rejection
+  it cannot remember would be repeated on every poll.
+- **Waits run on uptime.** Correcting the computer's clock does not shorten a
+  back-off. After a restart the saved wall-clock time is all there is.
+- **Ages run on Dexcom's clock.** The `Date` header of the last good readings
+  call, plus uptime since then, is the time a reading's age is measured from.
+  Until that is known the reading is drawn as stale. A computer whose clock is
+  slow would otherwise show an old reading as a new one.
+
 ## What the user has to supply
 
 The credentials of the **sharer**: the Dexcom account the G7 app on the

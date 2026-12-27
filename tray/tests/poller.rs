@@ -315,3 +315,33 @@ fn oversize_response_is_refused() {
     assert!(!snap.live);
     assert!(snap.message.contains("more data"), "{}", snap.message);
 }
+
+#[cfg(unix)]
+#[test]
+fn unwritable_disk_never_sends_a_rejected_password_twice() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |env: &Env, m| std::fs::set_permissions(&env.dir, std::fs::Permissions::from_mode(m)).unwrap();
+    let logins = |env: &Env| env.calls().iter().filter(|c| c.starts_with("/General/")).count();
+    let env = Env::new();
+    env.sign_in("correct horse").unwrap();
+    {
+        let mut f = env.fake.lock().unwrap();
+        f.password = "changed".into();
+        f.kill_sessions = true;
+    }
+    env.calls();
+    mode(&env, 0o500);
+    for _ in 0..5 {
+        let snap = env.poll();
+        assert!(!snap.live && !snap.needs_login);
+        assert!(snap.message.contains("cannot save files"), "{}", snap.message);
+        assert_eq!(snap.latest().unwrap().v, 142);
+    }
+    assert!(env.sign_in("changed").unwrap_err().contains("cannot save files"));
+    let while_unwritable = logins(&env);
+    mode(&env, 0o700);
+    assert_eq!(while_unwritable, 0);
+    assert!(env.poll().needs_login);
+    env.poll();
+    assert_eq!(logins(&env), 1, "once, then remembered");
+}

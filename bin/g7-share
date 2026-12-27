@@ -17,6 +17,7 @@ account is not re-authenticated on every poll.
 """
 
 import getpass
+import email.utils
 import json
 import os
 import pwd
@@ -62,6 +63,8 @@ BAD_CREDENTIALS = {
 LOCKOUT_CODE = "SSO_AuthenticateMaxAttemptsExceeed"
 LOCKOUT_SECONDS = 30 * 60
 TRANSIENT_BACKOFF_SECONDS = 90
+# A phone's clock may run a little ahead. Further than this and it is ours that is wrong.
+CLOCK_SLACK_SECONDS = 300
 
 
 class ShareError(Exception):
@@ -230,7 +233,7 @@ def _base_url(region):
     return BASES[region]
 
 
-def _post(url, body, max_bytes):
+def _post(url, body, max_bytes, seen=None):
     data = None if body is None else json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Accept", "application/json")
@@ -246,6 +249,8 @@ def _post(url, body, max_bytes):
     try:
         with opener.open(req, timeout=HTTP_TIMEOUT) as resp:
             raw = resp.read(max_bytes + 1)
+            if seen is not None:
+                seen["server_now"] = _http_date(resp.headers.get("Date"))
     except urllib.error.HTTPError as err:
         try:
             raw = err.read(AUTH_MAX_BYTES + 1)
@@ -262,6 +267,14 @@ def _post(url, body, max_bytes):
         return json.loads(raw.decode("utf-8")) if raw.strip() else None
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ShareError("malformed", "Dexcom sent something that was not JSON.") from None
+
+
+def _http_date(text):
+    try:
+        t = int(email.utils.parsedate_to_datetime(text).timestamp())
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return t if 1_400_000_000 <= t <= 4_000_000_000 else None
 
 
 def _reason(err):
@@ -287,7 +300,7 @@ def _dexcom_error(status, raw):
         return ShareError(code, BAD_CREDENTIALS[code], needs_login=True)
     if code == LOCKOUT_CODE:
         return ShareError(code, "Too many sign-in attempts. Dexcom has locked sign-in for a while.",
-                          retry_after=int(time.time()) + LOCKOUT_SECONDS)
+                          retry_after=now() + LOCKOUT_SECONDS)
     if code:
         return ShareError(code, "Dexcom returned %s." % code)
     return ShareError("http_%d" % status, "Dexcom answered with HTTP %d." % status)
@@ -317,8 +330,10 @@ def login(base, account_id, password):
 
 
 def fetch_readings(base, session_id, minutes, max_count):
+    """Return the readings, newest first, and Dexcom's own time or None."""
+    seen = {}
     query = urllib.parse.urlencode({"sessionId": session_id, "minutes": minutes, "maxCount": max_count})
-    doc = _post(base + "/Publisher/ReadPublisherLatestGlucoseValues?" + query, None, READ_MAX_BYTES)
+    doc = _post(base + "/Publisher/ReadPublisherLatestGlucoseValues?" + query, None, READ_MAX_BYTES, seen)
     if doc is None:
         doc = []
     if not isinstance(doc, list):
@@ -329,7 +344,7 @@ def fetch_readings(base, session_id, minutes, max_count):
         if reading is not None:
             out.append(reading)
     out.sort(key=lambda r: r["t"], reverse=True)
-    return out
+    return out, seen.get("server_now")
 
 
 _WT_RE = re.compile(r"^/?Date\((-?\d{1,16})(?:[+-]\d{4})?\)/?$")
@@ -400,16 +415,63 @@ def now():
     return int(time.time())
 
 
+def uptime():
+    """Seconds since boot, sleep included. Setting the clock does not move it."""
+    return int(time.clock_gettime(time.CLOCK_BOOTTIME))
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read(64).strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _same_boot(doc):
+    return bool(boot_id()) and doc.get("boot_id") == boot_id()
+
+
+def _clock_mark(server_now, readings):
+    """Dexcom's time and this computer's uptime at one moment, for _true_now."""
+    if server_now is None:
+        # No Date header. Believe our own clock unless a reading is ahead of it.
+        server_now = now()
+        if readings and readings[0]["t"] > server_now + CLOCK_SLACK_SECONDS:
+            return None
+    return {"server": server_now, "uptime": uptime(), "boot_id": boot_id()}
+
+
+def _true_now(dirs):
+    """The time by Dexcom's clock, and whether it is known.
+
+    The computer's clock can be slow, and a slow clock makes an old reading
+    look new. Without a fetch since boot there is nothing to check it against.
+    """
+    mark = (read_json(dirs.state, "last.json") or {}).get("clock")
+    if isinstance(mark, dict) and _same_boot(mark):
+        server, up = mark.get("server"), mark.get("uptime")
+        if isinstance(server, int) and isinstance(up, int) and uptime() >= up:
+            return server + uptime() - up, True
+    return now(), False
+
+
 def _backoff(dirs):
     doc = read_json(dirs.state, "backoff.json") or {}
     until = doc.get("until")
+    # Correcting the clock must not cut a wait short, so within one boot the
+    # wait is measured by uptime. After a reboot only the clock is left.
+    if isinstance(doc.get("uptime_until"), int) and _same_boot(doc):
+        until = now() + doc["uptime_until"] - uptime()
     if isinstance(until, int) and until > now() and until < now() + 86400:
         return until, str(doc.get("message", ""))[:200], str(doc.get("code", ""))[:64]
     return 0, "", ""
 
 
 def _set_backoff(dirs, until, code, message):
-    write_json(dirs.state, "backoff.json", {"until": int(until), "code": code, "message": message})
+    write_json(dirs.state, "backoff.json", {
+        "until": int(until), "uptime_until": uptime() + int(until) - now(), "boot_id": boot_id(),
+        "code": code, "message": message})
 
 
 def _auth_failure(dirs):
@@ -444,7 +506,22 @@ def _session_for(dirs, creds, base):
     return _new_session(dirs, creds, base), True
 
 
+def _check_disk(dirs):
+    """Refuse to sign in when the outcome could not be written down.
+
+    A rejected password that is not remembered would be sent again on every
+    poll until Dexcom locked the account.
+    """
+    try:
+        write_json(dirs.state, "probe.json", {"pad": "x" * 4096})
+        remove_file(dirs.state, "probe.json")
+    except OSError as err:
+        raise ShareError("disk", "Not signing in to Dexcom, because this computer cannot save files: %s."
+                         % (err.strerror or "disk error")) from None
+
+
 def _new_session(dirs, creds, base):
+    _check_disk(dirs)
     account_id = creds["account_id"]
     if not account_id:
         account_id = authenticate(base, creds["account_name"], creds["password"])
@@ -475,13 +552,13 @@ def read_latest(dirs, minutes, max_count):
     try:
         sid, fresh = _session_for(dirs, creds, base)
         try:
-            readings = fetch_readings(base, sid, minutes, max_count)
+            readings, server_now = fetch_readings(base, sid, minutes, max_count)
         except ShareError as err:
             if err.code != "session" or fresh or time.monotonic() - started > TOTAL_DEADLINE - HTTP_TIMEOUT:
                 raise
             remove_file(dirs.state, "session.json")
             sid = _new_session(dirs, creds, base)
-            readings = fetch_readings(base, sid, minutes, max_count)
+            readings, server_now = fetch_readings(base, sid, minutes, max_count)
     except ShareError as err:
         if err.needs_login:
             write_json(dirs.state, "auth.json", {"failed": True, "code": err.code, "message": err.message, "at": now()})
@@ -495,7 +572,8 @@ def read_latest(dirs, minutes, max_count):
                 "source": "cache", "account": account_label(creds)}
 
     remove_file(dirs.state, "backoff.json")
-    write_json(dirs.state, "last.json", {"fetched_at": now(), "readings": readings[:288]})
+    write_json(dirs.state, "last.json", {
+        "fetched_at": now(), "readings": readings[:288], "clock": _clock_mark(server_now, readings)})
     return {"ok": True, "readings": readings, "fetched_at": now(), "source": "live",
             "account": account_label(creds), "region": creds["region"]}
 
@@ -522,7 +600,9 @@ def _int_arg(args, flag, default, low, high):
 def cmd_read(dirs, args):
     minutes = _int_arg(args, "--minutes", 180, 1, 1440)
     max_count = _int_arg(args, "--max-count", 36, 1, 288)
-    _emit(read_latest(dirs, minutes, max_count))
+    doc = read_latest(dirs, minutes, max_count)
+    doc["now"], doc["clock_ok"] = _true_now(dirs)
+    _emit(doc)
     return 0
 
 
@@ -566,7 +646,7 @@ def _login_report(interactive, doc, rc):
         latest = doc.get("latest")
         err.write("\nSigned in as %s.\n" % doc.get("account", ""))
         if latest:
-            age = max(0, now() - latest["t"]) // 60
+            age = max(0, doc["now"] - latest["t"]) // 60
             err.write("Latest reading: %d mg/dL, %s, %d min ago.\n" % (latest["v"], latest["trend"], age))
         else:
             err.write("No reading in the last 24 hours. Check that Share is on in the G7 app.\n")
@@ -622,7 +702,7 @@ def cmd_login(dirs, args):
     base = _base_url(region)
     try:
         sid = _new_session(dirs, creds, base)
-        readings = fetch_readings(base, sid, 1440, 1)
+        readings, server_now = fetch_readings(base, sid, 1440, 1)
     except ShareError as err:
         remove_file(dirs.state, "session.json")
         if err.retry_after:
@@ -632,10 +712,11 @@ def cmd_login(dirs, args):
     write_json(dirs.config, "credentials.json", {"version": 1, **creds})
     remove_file(dirs.state, "auth.json")
     remove_file(dirs.state, "backoff.json")
-    write_json(dirs.state, "last.json", {"fetched_at": now(), "readings": readings})
+    write_json(dirs.state, "last.json", {
+        "fetched_at": now(), "readings": readings, "clock": _clock_mark(server_now, readings)})
     latest = readings[0] if readings else None
     return _login_report(interactive, {"ok": True, "account": account_label(creds), "region": region,
-           "latest": latest, "message": "Signed in."}, 0)
+           "latest": latest, "now": _true_now(dirs)[0], "message": "Signed in."}, 0)
 
 
 def _ask(use_id):

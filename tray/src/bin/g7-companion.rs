@@ -302,12 +302,13 @@ fn worker(rx: mpsc::Receiver<Cmd>, proxy: tao::event_loop::EventLoopProxy<UserEv
 
 fn make_icon(store: &Store, snap: &Snapshot) -> (Icon, String) {
     let settings = store.load_settings();
-    let t = now();
+    let clock = g7::clock::now();
+    let t = clock.secs;
     let latest = snap.latest();
-    let stale = model::is_stale(latest, t, settings.stale_minutes());
+    let stale = model::is_stale(latest, t, clock.stale_limit(settings.stale_minutes()));
     let band = latest.map(|r| model::classify(r.v, &settings.thresholds()));
     let color = icon::band_color(band, stale);
-    let label = model::bar_label(latest, t, settings.unit, settings.stale_minutes(), snap.signed_in && !snap.needs_login);
+    let label = model::bar_label(latest, t, settings.unit, clock.stale_limit(settings.stale_minutes()), snap.signed_in && !snap.needs_login);
     #[cfg(target_os = "macos")]
     let rgba = icon::dot_icon(color);
     #[cfg(not(target_os = "macos"))]
@@ -327,20 +328,21 @@ fn render(
     #[cfg(target_os = "macos")] chart: Option<&macos_chart::Slot>,
 ) {
     let settings = store.load_settings();
-    let t = now();
+    let clock = g7::clock::now();
+    let t = clock.secs;
     let (icon, label) = make_icon(store, snap);
     let _ = tray.set_icon(Some(icon));
     tray.set_title(Some(&label));
 
     let latest = snap.latest();
-    let stale = model::is_stale(latest, t, settings.stale_minutes());
+    let stale = model::is_stale(latest, t, clock.stale_limit(settings.stale_minutes()));
     let tooltip = match latest {
         Some(r) => format!(
             "{} {} {}, {}{}",
             model::format_value(r.v, settings.unit),
             settings.unit.label(),
             r.trend.words(),
-            model::format_age_long(model::age_seconds(r, t)),
+            model::age_text(r, t, stale),
             if stale { " (not updating)" } else { "" }
         ),
         None if !snap.signed_in => "G7 Companion: not signed in".into(),
@@ -359,7 +361,7 @@ fn render(
             ));
             items.detail.set_text(format!(
                 "{}{}",
-                model::format_age_long(model::age_seconds(r, t)),
+                model::age_text(r, t, stale),
                 if stale { ", not updating" } else { "" }
             ));
         }

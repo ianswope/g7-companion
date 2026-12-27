@@ -110,6 +110,7 @@ The plugin needs nothing beyond the Python 3 that Omarchy already ships.
 | red | below your low threshold (70 by default) |
 | amber | above your high threshold (180 by default) |
 | grey with an age, `142 → 25m` | **the number is old**. Nothing new has arrived for that long |
+| grey with `?` | the age is not known yet, because Dexcom has not been reached since the computer or app started |
 
 The grey state is the important one. If the wearer's phone loses signal, runs
 out of battery or is out of range of the sensor, the last number stays on

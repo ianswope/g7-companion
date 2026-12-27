@@ -174,7 +174,7 @@ Panel {
             }
 
             Text {
-              text: Model.formatAgeLong(g7.ageSec) + (g7.stale ? " · not updating" : "")
+              text: Model.ageText(g7.ageSec, g7.stale) + (g7.stale ? " · not updating" : "")
               textFormat: Text.PlainText
               color: g7.stale ? root.urgent : root.dim
               font.family: root.fontFamily

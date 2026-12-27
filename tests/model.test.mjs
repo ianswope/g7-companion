@@ -10,7 +10,7 @@ const M = {};
 vm.runInNewContext(src + "\n;Object.assign(__out, {" +
   "trendArrow, trendWords, sanitize, parseHelperOutput, formatValue, unitLabel, delta, formatDelta," +
   "classify, ageSeconds, formatAge, formatAgeLong, isStale, barLabel, headline, sparkPoints," +
-  "clampInt, thresholds, nextPollSeconds });", { __out: M });
+  "clampInt, thresholds, nextPollSeconds, advanceNow, staleLimit, ageText });", { __out: M });
 
 const T = { urgentLow: 55, low: 70, high: 180 };
 // Objects built inside the vm have that realm's prototypes; compare as data.
@@ -125,4 +125,32 @@ test("polling never runs ahead of a Dexcom back-off", () => {
   assert.equal(M.nextPollSeconds({ signingInUntil: NOW + 30, retryAfter: 0 }, 60, NOW), 5);
   assert.equal(M.nextPollSeconds({ signingInUntil: NOW - 1, retryAfter: 0 }, 60, NOW), 60);
   assert.equal(M.nextPollSeconds({ signingInUntil: 0, retryAfter: NOW + 1800 }, 60, NOW), 1801);
+});
+
+test("a wrong clock never makes an old reading look current", () => {
+  const opts = { unit: "mgdl", staleMinutes: 10, signedIn: true };
+  const old = { t: NOW - 25 * 60, v: 142, trend: "Flat" };
+  // 20 minutes slow: the reading appears to be from the future.
+  assert.equal(M.barLabel({ t: NOW + 20 * 60, v: 142, trend: "Flat" }, NOW, opts), "142 → ?");
+  assert.ok(M.isStale(M.ageSeconds({ t: NOW + 20 * 60 }, NOW), 10));
+  // A phone a little ahead of us is still fine.
+  assert.equal(M.barLabel({ t: NOW + 60, v: 142, trend: "Flat" }, NOW, opts), "142 →");
+  // Dexcom's clock not seen yet: always marked, and never "now".
+  const unknown = { ...opts, staleMinutes: M.staleLimit(10, false) };
+  assert.equal(M.barLabel({ t: NOW - 5, v: 142, trend: "Flat" }, NOW, unknown), "142 → ?");
+  assert.equal(M.barLabel(old, NOW, unknown), "142 → 25m");
+  assert.equal(M.staleLimit(10, true), 10);
+  assert.equal(M.ageText(5, true), "age unknown");
+  assert.equal(M.ageText(5, false), "just now");
+});
+
+test("between polls the clock only moves forward", () => {
+  assert.equal(M.advanceNow(NOW, 1000, 1015, 15), NOW + 15);
+  assert.equal(M.advanceNow(NOW, 1000, 8200, 15), NOW + 7200, "time asleep counts");
+  assert.equal(M.advanceNow(NOW, 5000, 3800, 15), NOW + 15, "clock set back");
+});
+
+test("the helper's clock is read strictly", () => {
+  assert.equal(M.parseHelperOutput(JSON.stringify({ ok: true, now: NOW, clock_ok: true })).now, NOW);
+  assert.equal(M.parseHelperOutput(JSON.stringify({ ok: true, now: "x", clock_ok: 1 })).clockOk, false);
 });

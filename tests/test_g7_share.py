@@ -4,6 +4,7 @@ The helper is imported as a module and pointed at a temporary home directory
 and a loopback server, so nothing here touches the real ~/.config or Dexcom.
 """
 
+import errno
 import importlib.machinery
 import importlib.util
 import io
@@ -290,6 +291,66 @@ class HelperTest(unittest.TestCase):
         rc, doc = self.run_cmd("read")
         self.assertEqual(self.share.calls, [], "a transient failure waits before retrying")
         self.assertIn(doc["error"], ("network",))
+
+    def test_full_disk_never_sends_a_rejected_password_twice(self):
+        self.sign_in()
+        self.share.accounts["kid@example.com"] = ("changed", ACCOUNT_ID)
+        self.share.kill_sessions = True
+
+        def full(*_args):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        working, self.mod.write_json = self.mod.write_json, full
+        self.share.calls.clear()
+        for _ in range(5):
+            rc, doc = self.run_cmd("read")
+            self.assertEqual(rc, 0)
+            self.assertEqual(doc["error"], "disk")
+            self.assertEqual(doc["readings"][0]["v"], 142)
+        self.assertEqual([c for c in self.share.calls if "/General/" in c], [])
+        self.mod.write_json = working
+        self.run_cmd("read")
+        self.run_cmd("read")
+        self.assertEqual(len([c for c in self.share.calls if "/General/" in c]), 1, "once, then remembered")
+
+    def test_correcting_a_slow_clock_does_not_end_the_lockout_wait(self):
+        self.sign_in()
+        self.share.lockout = True
+        self.share.kill_sessions = True
+        self.mod.now = lambda: int(time.time()) - 2400
+        self.run_cmd("read")
+        self.mod.now = lambda: int(time.time())
+        self.share.calls.clear()
+        rc, doc = self.run_cmd("read")
+        self.assertEqual(self.share.calls, [])
+        self.assertGreater(doc["retry_after"], int(time.time()) + 29 * 60)
+        up = self.mod.uptime()
+        self.mod.uptime = lambda: up + 1801
+        self.run_cmd("read")
+        self.assertNotEqual(self.share.calls, [], "the wait does end")
+
+    def test_age_is_judged_by_dexcoms_clock(self):
+        self.mod.now = lambda: int(time.time()) - 1200
+        self.sign_in()
+        rc, doc = self.run_cmd("read")
+        self.assertTrue(doc["clock_ok"])
+        self.assertLess(abs(doc["now"] - time.time()), 5)
+        # Offline, the time still moves on with uptime.
+        self.point_at("http://127.0.0.1:1/Services")
+        up = self.mod.uptime()
+        self.mod.uptime = lambda: up + 900
+        rc, doc = self.run_cmd("read")
+        self.assertTrue(doc["clock_ok"])
+        self.assertLess(abs(doc["now"] - time.time() - 900), 5)
+        # After a reboot nothing vouches for the clock until the next fetch.
+        self.mod.boot_id = lambda: "another-boot"
+        rc, doc = self.run_cmd("read")
+        self.assertFalse(doc["clock_ok"])
+
+    def test_http_dates(self):
+        self.assertEqual(self.mod._http_date("Fri, 10 Oct 2025 16:05:45 GMT"), 1760112345)
+        for bad in (None, "", "yesterday", "Thu, 01 Jan 1970 00:00:00 GMT"):
+            self.assertIsNone(self.mod._http_date(bad))
 
     def test_oversize_body_is_refused(self):
         self.sign_in()

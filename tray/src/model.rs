@@ -111,10 +111,23 @@ pub fn format_age_long(seconds: i64) -> String {
     format!("{} days ago", h / 24)
 }
 
+/// A phone's clock may run a little ahead. A reading further in the future
+/// than this means our clock is wrong, so its age is not known.
+pub const CLOCK_SLACK_SECONDS: i64 = 300;
+
+/// The age in words. A stale reading that looks new has an age nobody knows.
+pub fn age_text(r: &Reading, now: i64, stale: bool) -> String {
+    let seconds = age_seconds(r, now);
+    if stale && seconds < 60 {
+        return "age unknown".into();
+    }
+    format_age_long(seconds)
+}
+
 pub fn is_stale(r: Option<&Reading>, now: i64, stale_minutes: i64) -> bool {
     match r {
         None => true,
-        Some(r) => age_seconds(r, now) > stale_minutes * 60,
+        Some(r) => r.t - now > CLOCK_SLACK_SECONDS || age_seconds(r, now) > stale_minutes * 60,
     }
 }
 
@@ -276,7 +289,7 @@ pub fn chart_content(
     };
     let age = match latest {
         Some(r) => {
-            let mut text = format_age_long(age_seconds(r, now));
+            let mut text = age_text(r, now, stale);
             if stale {
                 text.push_str(" · not updating");
             }
@@ -329,7 +342,8 @@ pub fn bar_label(r: Option<&Reading>, now: i64, unit: Unit, stale_minutes: i64, 
     }
     if is_stale(Some(r), now, stale_minutes) {
         s.push(' ');
-        s.push_str(&format_age(age_seconds(r, now)));
+        let age = age_seconds(r, now);
+        s.push_str(&if age < 60 { "?".into() } else { format_age(age) });
     }
     s
 }
@@ -358,6 +372,10 @@ mod tests {
         assert_eq!(bar_label(Some(&r(660, 142, Trend::Flat)), NOW, Unit::Mgdl, 10, true), "142 → 11m");
         assert_eq!(bar_label(Some(&r(83 * 60, 142, Trend::Flat)), NOW, Unit::Mgdl, 10, true), "142 → 1h 23m");
         assert_eq!(bar_label(Some(&r(60, 54, Trend::DoubleDown)), NOW, Unit::Mmol, 10, true), "3.0 ⇊");
+        assert_eq!(bar_label(Some(&r(-60, 142, Trend::Flat)), NOW, Unit::Mgdl, 10, true), "142 →");
+        assert_eq!(bar_label(Some(&r(-1200, 142, Trend::Flat)), NOW, Unit::Mgdl, 10, true), "142 → ?");
+        assert_eq!(bar_label(Some(&r(5, 142, Trend::Flat)), NOW, Unit::Mgdl, -1, true), "142 → ?");
+        assert_eq!(age_text(&r(5, 142, Trend::Flat), NOW, true), "age unknown");
         assert_eq!(bar_label(None, NOW, Unit::Mgdl, 10, true), "G7 --");
         assert_eq!(bar_label(None, NOW, Unit::Mgdl, 10, false), "G7");
     }

@@ -46,23 +46,35 @@ Item {
   property var readings: []
   readonly property var latest: readings.length > 0 ? readings[0] : null
 
-  // Wall clock in seconds, ticking so ages and staleness move between polls.
-  property int now: Math.floor(Date.now() / 1000)
+  // Dexcom's time in seconds. The helper sets it on every poll, and it ticks
+  // so ages and staleness move between polls. The computer's own clock is only
+  // used for the difference: if it is slow, an old reading would look new.
+  property int now: wallNow()
+  property int lastWall: wallNow()
+  property bool clockOk: false
+  readonly property int staleLimit: Model.staleLimit(staleMinutes, clockOk)
+
+  function wallNow() { return Math.floor(Date.now() / 1000) }
+  function tick() {
+    var wall = wallNow()
+    now = Model.advanceNow(now, lastWall, wall, clockTimer.interval / 1000)
+    lastWall = wall
+  }
   readonly property int ageSec: Model.ageSeconds(latest, now)
-  readonly property bool stale: Model.isStale(ageSec, staleMinutes)
+  readonly property bool stale: Model.isStale(ageSec, staleLimit)
   readonly property string band: Model.classify(latest ? latest.v : NaN, thresholds)
   readonly property var change: Model.delta(readings)
 
   readonly property string barText: Model.barLabel(latest, now, {
     unit: unit,
-    staleMinutes: staleMinutes,
+    staleMinutes: staleLimit,
     signedIn: signedIn && !needsLogin,
     showTrend: setting("showTrend", true) !== false,
     alwaysShowAge: setting("alwaysShowAge", false) === true
   })
   readonly property string headline: Model.headline({
     signedIn: signedIn, needsLogin: needsLogin, reading: latest,
-    now: now, unit: unit, message: message
+    now: now, unit: unit, message: message, staleMinutes: staleLimit
   })
 
   function localPath(relative) {
@@ -97,6 +109,11 @@ Item {
       message = "The G7 helper returned something unexpected."
       return
     }
+    if (doc.now > 0) {
+      now = doc.now
+      lastWall = wallNow()
+      clockOk = doc.clockOk
+    }
     ready = true
     signedIn = doc.error !== "signed_out"
     needsLogin = doc.needsLogin
@@ -112,7 +129,7 @@ Item {
 
   function schedule() {
     pollTimer.interval = Model.nextPollSeconds(
-      { signingInUntil: signInUntil, retryAfter: retryAfter }, refreshSec, now) * 1000
+      { signingInUntil: signInUntil, retryAfter: retryAfter }, refreshSec, wallNow()) * 1000
     pollTimer.restart()
   }
 
@@ -140,7 +157,7 @@ Item {
       readKill.stop()
       var text = root.buf
       root.buf = ""
-      root.now = Math.floor(Date.now() / 1000)
+      root.tick()
       if (root.overflow) {
         root.errorCode = "helper"
         root.message = "The G7 helper printed more than expected."
@@ -179,10 +196,11 @@ Item {
   }
 
   Timer {
+    id: clockTimer
     interval: 15000
     repeat: true
     running: true
-    onTriggered: root.now = Math.floor(Date.now() / 1000)
+    onTriggered: root.tick()
   }
 
   // ── sign in and out ───────────────────────────────────────────────────────
@@ -194,8 +212,7 @@ Item {
     var argv = ["/usr/bin/xdg-terminal-exec", "--app-id=org.omarchy.terminal",
       "--title=G7 Companion sign-in", "-e"].concat(helperArgv(args))
     Quickshell.execDetached(argv)
-    now = Math.floor(Date.now() / 1000)
-    signInUntil = now + Model.SIGN_IN_WATCH_SECONDS
+    signInUntil = wallNow() + Model.SIGN_IN_WATCH_SECONDS
     pollTimer.interval = 5000
     pollTimer.restart()
   }
